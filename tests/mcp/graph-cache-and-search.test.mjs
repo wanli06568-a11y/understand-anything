@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -39,6 +39,27 @@ function fixture(legacy = false) {
 }
 
 describe("MCP graph cache", () => {
+  it("keeps domain indexes separate and invalidates only the changed selection", () => {
+    const { root, directory, graph } = fixture();
+    const domainPath = join(directory, "domain-graph.json");
+    const domain = { ...graph, nodes: [{ ...graph.nodes[0], id: "domain:auth", type: "domain", name: "Authentication domain" }] };
+    writeFileSync(domainPath, JSON.stringify(domain));
+    const cache = new GraphCache();
+    const structural = cache.get(root);
+    const first = cache.get(root, "domain");
+    expect(first).not.toBe(structural);
+    expect(first.searchEngine.search("Authentication")[0].nodeId).toBe("domain:auth");
+    domain.nodes[0].name = "Updated domain";
+    writeFileSync(domainPath, JSON.stringify(domain));
+    expect(cache.get(root, "domain")).not.toBe(first);
+    expect(cache.get(root)).toBe(structural);
+    writeFileSync(join(directory, "publication.json"), "{}");
+    expect(() => cache.get(root, "domain")).toThrow(/publication is incomplete/);
+    rmSync(join(directory, "publication.json"));
+    rmSync(domainPath);
+    expect(cache.get(root, "domain")).toBeNull();
+    expect(cache.get(root)).toBe(structural);
+  });
   it("reuses the parsed graph and index, invalidates independently on size or mtime, and handles deletion", () => {
     const { root, graph, graphPath, directory } = fixture();
     const cache = new GraphCache();
@@ -73,6 +94,30 @@ describe("MCP graph cache", () => {
     expect(cache.get(root).graphPath).toContain(".understand-anything");
   });
 
+  it("reloads an equal-size replacement with preserved mtime and evicts the least recently used project", () => {
+    const first = fixture();
+    const second = fixture();
+    const third = fixture();
+    const cache = new GraphCache(2);
+    const original = cache.get(first.root);
+    const secondIndex = cache.get(second.root);
+    expect(cache.get(first.root)).toBe(original);
+    cache.get(third.root);
+    expect(cache.get(first.root)).toBe(original);
+    expect(cache.get(second.root)).not.toBe(secondIndex);
+    const before = cache.get(first.root);
+    const previousStat = statSync(first.graphPath);
+    first.graph.nodes[0].name = "startUser";
+    const replacement = `${first.graphPath}.pending`;
+    writeFileSync(replacement, JSON.stringify(first.graph));
+    expect(statSync(replacement).size).toBe(previousStat.size);
+    utimesSync(replacement, previousStat.atime, previousStat.mtime);
+    renameSync(replacement, first.graphPath);
+    const changed = cache.get(first.root);
+    expect(changed).not.toBe(before);
+    expect(changed.nodes.get("login").name).toBe("startUser");
+  });
+
   it("preserves schema validation and publication barriers on cache hits", () => {
     const { root, directory, graphPath } = fixture();
     const cache = new GraphCache();
@@ -88,6 +133,37 @@ describe("MCP graph cache", () => {
 });
 
 describe("understand_search over stdio", () => {
+  it("routes all graph consumers to a standalone domain graph and reports missing selections", async () => {
+    const { root, directory, graph, graphPath } = fixture(true);
+    graph.nodes = [
+      { ...graph.nodes[0], id: "domain:auth", type: "domain", name: "Authentication domain", domainMeta: { businessRules: ["过期会话立即撤销"] } },
+      { ...graph.nodes[0], id: "flow:login", type: "flow", name: "Login flow" },
+    ];
+    graph.edges = [{ source: "domain:auth", target: "flow:login", type: "contains_flow", direction: "forward", weight: 1 }];
+    writeFileSync(join(directory, "domain-graph.json"), JSON.stringify(graph));
+    rmSync(graphPath);
+    writeFileSync(join(root, "auth.ts"), "export const changed = true;\n");
+    const client = new Client({ name: "domain-test", version: "1.0.0" });
+    clients.push(client);
+    await client.connect(new StdioClientTransport({ command: process.execPath,
+      args: [join(mcpRoot, "bin/understand-anything-mcp.mjs")], stderr: "pipe" }));
+    for (const [name, args, expected] of [
+      ["understand_status", {}, "domain-graph.json"],
+      ["understand_search", { query: "过期会话" }, "Authentication domain"],
+      ["understand_explain", { path: "domain:auth" }, "Internal Components"],
+      ["understand_diff", {}, "Login flow"],
+      ["understand_onboard", {}, "Component Map"],
+    ]) {
+      const result = await client.callTool({ name, arguments: { projectPath: root, graph: "domain", ...args } });
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      expect(result.content[0].text).toContain(expected);
+      if (name !== "understand_status") expect(result.content[0].text).toContain("Re-run /understand-domain");
+    }
+    const missing = await client.callTool({ name: "understand_search", arguments: { projectPath: root, query: "login" } });
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0].text).toContain("knowledge-graph.json");
+  });
+
   it("serves fresh snippets, excludes changed files, reloads graph metadata, and bounds context", async () => {
     const { root, graphPath, git } = fixture();
     const client = new Client({ name: "retrieval-test", version: "1.0.0" });
@@ -123,5 +199,5 @@ describe("understand_search over stdio", () => {
     const missing = await client.callTool({ name: "understand_search", arguments: { projectPath: root, query: "loginUser" } });
     expect(missing.isError).toBe(true);
     expect(missing.content[0].text).toContain("Run /understand first");
-  }, 30000);
+  });
 });
