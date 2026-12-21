@@ -40,13 +40,15 @@
  */
 
 import { createRequire, isBuiltin } from 'node:module';
-import { dirname, resolve, join, posix, isAbsolute, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import nativePath, { dirname, resolve, join, posix, isAbsolute, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { AnalysisRuntime } from '../../scripts/lib/analysis-runtime.mjs';
 import { ResolutionCache } from '../../scripts/lib/resolution-cache.mjs';
 import { createHash } from 'node:crypto';
+import { buildRubyContext, resolveRubyDependencies } from './ruby-resolution.mjs';
+import { buildCSharpNamespaces } from './csharp-namespaces.mjs';
 
 /**
  * Read a list of files concurrently while preserving result order. Failures
@@ -76,26 +78,15 @@ const pluginRoot = resolve(__dirname, '../..');
 const require = createRequire(resolve(pluginRoot, 'package.json'));
 const sax = require('sax');
 
-// ---------------------------------------------------------------------------
-// Resolve @understand-anything/core
-//
-// Node ESM dynamic import() requires a file:// URL on Windows; passing a raw
-// absolute path like "C:\..." throws ERR_UNSUPPORTED_ESM_URL_SCHEME because the
-// loader parses "C:" as a URL scheme. Wrap both resolutions in pathToFileURL().
-// ---------------------------------------------------------------------------
-let core;
-try {
-  core = await import(pathToFileURL(require.resolve('@understand-anything/core')).href);
-} catch {
-  // Fallback: direct path for installed plugin cache layouts
-  core = await import(pathToFileURL(resolve(pluginRoot, 'packages/core/dist/index.js')).href);
-}
-
-const { parseJsoncObject } = core;
+import { parseJsoncObject } from '../../packages/core/dist/jsonc.js';
 const coreRequire = createRequire(resolve(pluginRoot, 'packages/core/package.json'));
 const { parse: parseYaml } = coreRequire('yaml');
 const { minimatch } = coreRequire('minimatch');
-const typescript = coreRequire('typescript');
+let typescriptModule;
+function loadTypeScript() {
+  typescriptModule ??= coreRequire('typescript');
+  return typescriptModule;
+}
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -204,13 +195,15 @@ function dirOf(p) {
 // same config 1000 times).
 // ---------------------------------------------------------------------------
 
-function parseTsConfigText(raw, filename, cache) {
+function parseTsConfigText(raw, filename, cache, projectRoot) {
+  const typescript = loadTypeScript();
   parseJsoncObject(raw, filename);
   const fail = diagnostic => {
     throw new Error(`${filename}: ${typescript.flattenDiagnosticMessageText(diagnostic.messageText, '\n')}`);
   };
   const parsed = typescript.getParsedCommandLineOfConfigFile(filename, {}, {
     ...typescript.sys,
+    getCurrentDirectory: () => projectRoot,
     readFile(path) {
       const text = typescript.sys.readFile(path);
       if (text !== undefined) parseJsoncObject(text, path);
@@ -222,6 +215,9 @@ function parseTsConfigText(raw, filename, cache) {
   if (error) fail(error);
   const options = parsed.options;
   return {
+    filename,
+    fileNames: parsed.fileNames,
+    references: parsed.projectReferences ?? [],
     paths: new Map(Object.entries(options.paths ?? {})),
     pathsBase: options.baseUrl ?? options.pathsBasePath ?? dirname(filename),
     baseUrl: options.baseUrl,
@@ -229,6 +225,14 @@ function parseTsConfigText(raw, filename, cache) {
     moduleResolution: typescript.getEmitModuleResolutionKind(options),
     customConditions: options.customConditions ?? [],
   };
+}
+
+export function createTypeScriptFileLookup(projectRoot, files, pathApi = nativePath) {
+  const filesByAbsolutePath = new Map(files.map(file => {
+    const absolutePath = pathApi.resolve(projectRoot, file.path);
+    return [absolutePath, pathApi.relative(projectRoot, absolutePath).split(pathApi.sep).join('/')];
+  }));
+  return filename => filesByAbsolutePath.get(pathApi.resolve(projectRoot, filename));
 }
 
 /**
@@ -258,6 +262,9 @@ function parseTsConfigText(raw, filename, cache) {
  */
 async function loadTsConfigs(projectRoot, files) {
   const out = new Map();
+  const byFile = new Map();
+  const findProjectFile = createTypeScriptFileLookup(projectRoot, files);
+  const parsedConfigs = new Map();
   const cache = new Map();
   const warnings = [];
   const failures = [];
@@ -287,10 +294,44 @@ async function loadTsConfigs(projectRoot, files) {
       );
       continue;
     }
-    const parsed = parseTsConfigText(raw, resolve(projectRoot, p), cache);
-    out.set(dirOf(p), parsed);
+    const pending = [{ filename: resolve(projectRoot, p), raw }];
+    for (let index = 0; index < pending.length; index++) {
+      const entry = pending[index];
+      if (parsedConfigs.has(entry.filename)) continue;
+      const parsed = parseTsConfigText(entry.raw ?? readFileSync(entry.filename, 'utf8'), entry.filename, cache, projectRoot);
+      const { fileNames, references, ...config } = parsed;
+      parsedConfigs.set(entry.filename, { ...config, solution: references.length > 0 });
+      for (const filename of fileNames) {
+        const path = findProjectFile(filename);
+        if (path === undefined) continue;
+        if (!byFile.has(path)) byFile.set(path, []);
+        byFile.get(path).push(config);
+      }
+      for (const reference of references) {
+        const filename = resolve(loadTypeScript().resolveProjectReferencePath(reference));
+        const path = relative(projectRoot, filename);
+        if (path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+          throw new Error(`Project reference escapes projectRoot: ${filename}`);
+        }
+        if (parsedConfigs.has(filename)) continue;
+        pending.push({ filename });
+      }
+    }
+    out.set(dirOf(p), parsedConfigs.get(resolve(projectRoot, p)));
   }
-  return { configs: out, warnings, failures };
+  for (const configs of byFile.values()) configs.sort((first, second) => comparePaths(first.filename, second.filename));
+  return { configs: out, byFile, warnings, failures };
+}
+
+function configsForFile(file, ctx) {
+  const path = toPosix(file.path);
+  const owned = ctx.tsConfigsByFile.get(path);
+  const config = ctx.tsConfigs.get(findNearestConfigDir(dirOf(path), ctx.tsConfigs));
+  if (owned) {
+    const nearest = config && !config.solution ? owned.find(owner => owner.filename === config.filename) : undefined;
+    return nearest ? [nearest] : owned;
+  }
+  return config && !config.solution && /\.[cm]?jsx?$/.test(path) ? [config] : [undefined];
 }
 
 /**
@@ -817,16 +858,18 @@ async function buildResolutionContext(projectRoot, files) {
   for (const w of swiftResult.warnings) process.stderr.write(w);
   for (const w of workspaceResult.warnings) process.stderr.write(w);
   const tsConfigs = tsResult.configs;
+  const tsConfigsByFile = tsResult.byFile;
   const goModules = goResult.modules;
   const phpAutoloads = phpResult.autoloads;
   const workspacePackages = workspaceResult.packages;
   const typeScriptModuleFormats = new Map();
-  const packageJsonCache = typescript.createModuleResolutionCache(projectRoot, path => path).getPackageJsonInfoCache();
+  let packageJsonCache;
   for (const file of files) {
     if (file.fileCategory !== 'code' || !/[.][cm]?tsx?$/i.test(file.path)) continue;
-    const configDir = findNearestConfigDir(dirOf(toPosix(file.path)), tsConfigs);
-    const config = tsConfigs.get(configDir);
-    if (!/^node(?:16|18|20|next)$/.test(config?.moduleKind ?? '')) continue;
+    const configs = configsForFile(file, { tsConfigs, tsConfigsByFile });
+    if (!configs.some(config => /^node(?:16|18|20|next)$/.test(config?.moduleKind ?? ''))) continue;
+    const typescript = loadTypeScript();
+    packageJsonCache ??= typescript.createModuleResolutionCache(projectRoot, path => path).getPackageJsonInfoCache();
     typeScriptModuleFormats.set(file.path, typescript.getImpliedNodeFormatForFile(
       resolve(projectRoot, file.path), packageJsonCache, typescript.sys, { module: typescript.ModuleKind.NodeNext },
     ));
@@ -860,6 +903,7 @@ async function buildResolutionContext(projectRoot, files) {
     projectRoot,
     fileSet,
     tsConfigs,
+    tsConfigsByFile,
     typeScriptModuleFormats,
     goModules,
     goFilesByDir,
@@ -1175,6 +1219,8 @@ function matchWorkspaceSubpathExport(exports, key) {
  * `isRequire` selects the CommonJS condition family for require() sources.
  */
 function resolveWorkspaceImport(specifier, ctx, isRequire = false, config) {
+  if (!ctx.workspacePackages || ctx.workspacePackages.size === 0) return null;
+  const typescript = loadTypeScript();
   const baseConditions = isRequire ? WORKSPACE_REQUIRE_CONDITIONS : WORKSPACE_IMPORT_CONDITIONS;
   const conditions = {
     runtime: new Set([
@@ -1184,7 +1230,6 @@ function resolveWorkspaceImport(specifier, ctx, isRequire = false, config) {
     ]),
     fallback: baseConditions.fallback,
   };
-  if (!ctx.workspacePackages || ctx.workspacePackages.size === 0) return null;
   // Builtins are external even when a workspace package has the same name.
   if (isNodeBuiltinSpecifier(specifier)) return null;
   const directoryOnly = specifier.endsWith('/');
@@ -1239,7 +1284,7 @@ function resolveWorkspaceImport(specifier, ctx, isRequire = false, config) {
  * targets are anchored at THAT tsconfig's directory, matching the way the
  * TypeScript compiler resolves nested project configs.
  */
-export function resolveTsJsImport(rawImport, file, ctx, isRequire = false, isDynamic = false) {
+export function resolveTsJsImport(rawImport, file, ctx, isRequire = false, isDynamic = false, tsConfig = configsForFile(file, ctx)[0]) {
   if (!rawImport || typeof rawImport !== 'string') return null;
   const src = rawImport.trim();
   if (!src) return null;
@@ -1257,8 +1302,6 @@ export function resolveTsJsImport(rawImport, file, ctx, isRequire = false, isDyn
   // resolve against `pathsBase`, the directory TypeScript anchors them to.
   // Without the walk-up, a root tsconfig would either swallow aliases that
   // belong to a sub-package or fail to apply sub-package-defined aliases.
-  const tsConfigDir = findNearestConfigDir(importerDir, ctx.tsConfigs);
-  const tsConfig = tsConfigDir === undefined ? undefined : ctx.tsConfigs.get(tsConfigDir);
   if (tsConfig) {
     const { paths, pathsBase } = tsConfig;
     if (paths && paths.size > 0) {
@@ -1291,7 +1334,8 @@ export function resolveTsJsImport(rawImport, file, ctx, isRequire = false, isDyn
   // index before giving up; non-workspace bare specifiers still return null.
   const commonJsTs = (!isDynamic && /[.]cts$/i.test(file.path))
     || (/[.][cm]?tsx?$/i.test(file.path) && tsConfig?.moduleKind === 'commonjs')
-    || (!isDynamic && ctx.typeScriptModuleFormats.get(file.path) === typescript.ModuleKind.CommonJS);
+    || (!isDynamic && /^node(?:16|18|20|next)$/.test(tsConfig?.moduleKind ?? '')
+      && ctx.typeScriptModuleFormats.get(file.path) === loadTypeScript().ModuleKind.CommonJS);
   const workspaceResolved = resolveWorkspaceImport(src, ctx, isRequire || commonJsTs, tsConfig);
   if (workspaceResolved) return workspaceResolved;
 
@@ -2227,45 +2271,7 @@ export function resolveDartImport(rawImport, file, _ctx) {
 //                                  app/foo/bar.rb, or foo/bar.rb (whichever
 //                                  exists)
 //
-// Tree-sitter's Ruby extractor uses a single `imports` field for both forms
-// and drops the method name, so we cannot tell them apart from the
-// extractor output alone. Instead we use a regex pass on the file content,
-// which preserves the method name as the discriminator.
-//
-// The two forms are unambiguous in source — both start with the method name
-// followed by a quoted argument — so a focused regex is reliable.
 // ---------------------------------------------------------------------------
-
-const RUBY_REQUIRE_RE =
-  /\b(require_relative|require)\s*\(?\s*(['"])([^'"`\n]+?)\2/g;
-
-/**
- * Strip Ruby line comments (`# ...` to end of line) before running the
- * require regex. Ruby has no block comments at this scope (=begin/=end
- * exists but is rare; tree-sitter would normally handle that). Like the JS
- * stripper, this doesn't try to honor string contents — it's a heuristic.
- */
-function stripRubyComments(content) {
-  return content.replace(/#[^\n]*/g, '');
-}
-
-/**
- * Return [{ kind: 'relative'|'absolute', source }] for every require /
- * require_relative call in a Ruby file.
- */
-function parseRubyImports(content) {
-  const out = [];
-  let m;
-  const stripped = stripRubyComments(content);
-  RUBY_REQUIRE_RE.lastIndex = 0;
-  while ((m = RUBY_REQUIRE_RE.exec(stripped)) !== null) {
-    out.push({
-      kind: m[1] === 'require_relative' ? 'relative' : 'absolute',
-      source: m[3],
-    });
-  }
-  return out;
-}
 
 /**
  * Resolve a single Ruby require. Returns array (0 or 1 match).
@@ -2682,8 +2688,8 @@ function resolveImport(imp, file, ctx) {
   const lang = file.language;
   const src = imp.source;
   if (TS_JS_LANGS.has(lang)) {
-    const out = resolveTsJsImport(src, file, ctx, imp.isRequire === true, imp.isDynamic === true);
-    return out ? [out] : [];
+    return [...new Set(configsForFile(file, ctx).map(config =>
+      resolveTsJsImport(src, file, ctx, imp.isRequire === true, imp.isDynamic === true, config)).filter(Boolean))];
   }
   if (lang === 'python') {
     return resolvePythonImport(src, imp.specifiers, file, ctx);
@@ -2748,6 +2754,10 @@ async function main() {
 
   const inputRaw = readFileSync(inputPath, 'utf-8');
   const input = JSON.parse(inputRaw);
+  await extractImportMap(input, outputPath);
+}
+
+export async function extractImportMap(input, outputPath) {
   const { projectRoot, files, analysisPaths } = input;
 
   if (!projectRoot || !Array.isArray(files)) {
@@ -2756,23 +2766,26 @@ async function main() {
 
   const analysisFiles = selectAnalysisFiles(files, analysisPaths);
 
-  if (analysisFiles.length === 0) {
+  if (files.length === 0) {
     const output = {
       scriptCompleted: true,
       stats: { filesScanned: 0, filesWithImports: 0, totalEdges: 0 },
       failures: [],
       importMap: {},
+      namespaceImportMap: {},
+      csharpNamespaces: {},
     };
     writeFileSync(outputPath, JSON.stringify(output, null, 2), 'utf-8');
     process.stderr.write(
       'extract-import-map: filesScanned=0 filesWithImports=0 totalEdges=0\n',
     );
-    return;
+    return output;
   }
 
   const runtime = new AnalysisRuntime(projectRoot);
   const resolverVersion = createHash('sha256')
     .update(readFileSync(fileURLToPath(import.meta.url)))
+    .update(readFileSync(new URL('./ruby-resolution.mjs', import.meta.url)))
     .update(readFileSync(new URL('../../scripts/lib/resolution-cache.mjs', import.meta.url))).digest('hex');
   const resolutionCache = new ResolutionCache(projectRoot, resolverVersion);
   const failures = [];
@@ -2790,6 +2803,10 @@ async function main() {
   // `buildResolutionContext`.
   const ctx = await buildResolutionContext(projectRoot, files);
   failures.push(...ctx.failures);
+  if (treeSitterReady && analysisFiles.some(file => file.language === 'ruby')) {
+    Object.assign(ctx, await buildRubyContext(projectRoot, files, runtime));
+    failures.push(...ctx.rubyFailures);
+  }
   if (treeSitterReady) {
     ctx.csharp = await buildCSharpAnalysisContext(projectRoot, files, runtime);
   } else {
@@ -2815,6 +2832,11 @@ async function main() {
     }
 
     if (!treeSitterReady) {
+      importMap[path] = [];
+      continue;
+    }
+
+    if (file.language === 'ruby' && ctx.rubyFailedPaths.has(path)) {
       importMap[path] = [];
       continue;
     }
@@ -2860,16 +2882,14 @@ async function main() {
       resolved = await resolutionCache.resolve(file, content, ctx, runtime.revision(file), async (ctx) => {
         const resolvedSet = new Set();
 
-        // Ruby is the only language whose tree-sitter import field doesn't
-        // preserve the require vs require_relative discriminator, so the
-        // resolver needs the regex-parsed shape directly. All other tree-sitter
-        // languages get analyzed once and dispatched normally.
         if (file.language === 'ruby') {
-          for (const imp of parseRubyImports(content)) {
+          const ruby = ctx.rubyAnalyses.get(path);
+          for (const imp of ruby.requires) {
             for (const out of resolveRubyImport(imp, file, ctx)) {
               if (out && ctx.fileSet.has(out)) resolvedSet.add(out);
             }
           }
+          for (const out of resolveRubyDependencies(file, ruby, ctx)) resolvedSet.add(out);
         } else {
           const { analysis } = await runtime.analyze(file, content, (failure) => {
             throw new Error(failure.message);
@@ -2892,6 +2912,7 @@ async function main() {
             }
           }
         }
+        resolvedSet.delete(path);
         return [...resolvedSet].sort((a, b) =>
           file.language === 'scala'
             ? compareScalaPackageMembers(a, b)
@@ -2925,6 +2946,7 @@ async function main() {
     scriptCompleted: true,
     stats,
     failures,    importMap,
+    ...buildCSharpNamespaces(projectRoot, files, ctx.csharp.analysesByPath),
   };
 
   writeFileSync(outputPath, JSON.stringify(output, null, 2), 'utf-8');
@@ -2938,6 +2960,7 @@ async function main() {
     `filesWithImports=${filesWithImports} totalEdges=${totalEdges}\n`,
   );
   process.stderr.write(`analysis-cache: ${JSON.stringify(runtime.stats)} resolution-cache: ${JSON.stringify(resolutionCache.stats)}\n`);
+  return output;
 }
 
 // ---------------------------------------------------------------------------

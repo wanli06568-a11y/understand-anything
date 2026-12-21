@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, posix } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createIgnoreFilter, resolveUaDir } from '../../packages/core/dist/index.js';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join, posix } from 'node:path';
+import { createIgnoreFilter } from '../../packages/core/dist/ignore-filter.js';
+import { resolveUaDir } from '../../packages/core/dist/persistence/data-directory.js';
 import { AnalysisReportSchema, AnalysisFailureSchema } from '../../packages/core/dist/schema.js';
+import { assertScanResult } from './scan-result-contract.mjs';
+import { assertSourceAttribution } from './analysis-node-contract.mjs';
+import { assertStructuralRelationships } from '../../scripts/lib/source-relationships.mjs';
+import { scanProject } from './scan-project.mjs';
 
 const wholeFileTypes = new Set(['file', 'config', 'document', 'service', 'pipeline', 'schema', 'resource', 'table', 'endpoint']);
 export const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -34,6 +38,7 @@ function assertSamePaths(expected, actual, label) {
 
 export function assertFileCoverage(nodes, expected, label) {
   if (!Array.isArray(nodes)) throw new Error(`${label}: nodes must be an array`);
+  assertSourceAttribution(nodes, expected, label);
   const covered = nodes.filter(node => wholeFileTypes.has(node?.type)
     && typeof node.filePath === 'string' && node.id === `${node.type}:${node.filePath}`).map(node => node.filePath);
   assertSamePaths(expected, covered, `${label}: whole-file coverage`);
@@ -41,7 +46,7 @@ export function assertFileCoverage(nodes, expected, label) {
 
 export function readFullManifest(projectRoot) {
   const intermediate = join(resolveUaDir(projectRoot), 'intermediate');
-  const scan = readJson(join(intermediate, 'scan-result.json'));
+  const scan = assertScanResult(readJson(join(intermediate, 'scan-result.json')));
   const manifest = readJson(join(intermediate, 'batches.json'));
   const run = readJson(join(intermediate, 'analysis-run.json'));
   if (typeof run.runId !== 'string' || !run.runId || run.manifestDigest !== fileDigest(join(intermediate, 'batches.json'))) {
@@ -148,20 +153,19 @@ export function validateFullAnalysis(projectRoot, graph) {
   });
   if (graph !== undefined) {
     assertFileCoverage(graph.nodes, completedFiles, 'assembled graph');
+    assertStructuralRelationships(graph.nodes, graph.edges);
     if (graph.nodes.some(node => failedFiles.has(node.filePath))) throw new Error('Failed files must not contribute graph nodes');
   }
   return { ...input, analysis };
 }
 
-export function verifySourceSnapshot(projectRoot, scan, commit, { allowAdvancedHead = false } = {}) {
+export function verifySourceSnapshot(projectRoot, scan, commit, { allowAdvancedHead = false, readOnly = false } = {}) {
   if (typeof scan.contentDigest !== 'string' || !Array.isArray(scan.excludePatterns) || scan.excludeAnalysisData !== true) {
     throw new Error('Scan snapshot is incomplete; rerun project-scanner with --exclude-analysis-data');
   }
   const verificationPath = join(resolveUaDir(projectRoot), 'intermediate', 'publication-scan.json');
-  const scanArgs = [join(dirname(fileURLToPath(import.meta.url)), 'scan-project.mjs'), projectRoot, verificationPath, '--exclude-analysis-data'];
-  if (scan.excludePatterns.length) scanArgs.push('--exclude', scan.excludePatterns.join(','));
-  execFileSync(process.execPath, scanArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-  const currentScan = readJson(verificationPath);
+  const currentScan = scanProject(projectRoot, { excludePatterns: scan.excludePatterns, excludeAnalysisData: true });
+  if (!readOnly) writeFileSync(verificationPath, JSON.stringify(currentScan, null, 2), 'utf8');
   if (currentScan.failures.length || currentScan.contentDigest !== scan.contentDigest) {
     throw new Error('Source inventory changed since analysis; graph baseline not published');
   }
